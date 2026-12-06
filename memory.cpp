@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <cstdlib>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -31,7 +32,7 @@ int main(int argc, char *argv[]) {
     }
 
     std::string target_pkg = argv[1];
-    int port = (argc >= 3) ? std::stoi(argv[2]) : 8899;
+    int port = (argc >= 3) ? std::atoi(argv[2]) : 8899;
 
     if (!init(target_pkg)) {
         std::cerr << "初始化驱动或未找到目标进程: " << target_pkg << std::endl;
@@ -68,58 +69,54 @@ int main(int argc, char *argv[]) {
         std::string cmd(buffer);
         std::string reply = "ERR";
 
-        try {
-            auto parts = split_str(cmd, ':');
-            if (!parts.empty()) {
-                // 1. 获取模块基址: "base:libil2cpp.so" 或 "base:libUnreal.so:Cd"
-                if (parts[0] == "base" && parts.size() >= 2) {
-                    const char *seg = (parts.size() >= 3) ? parts[2].c_str() : "Xa";
-                    uintptr_t mod_base = smemory::get_module_base_str(parts[1].c_str(), 1, seg);
-                    reply = std::to_string(mod_base);
-                }
-                // 2. 直接地址读取: "read:int:十进制地址"
-                else if (parts[0] == "read" && parts.size() >= 3) {
-                    uintptr_t addr = std::stoull(parts[2]);
-                    if (parts[1] == "int") reply = std::to_string(read_int(addr));
-                    else if (parts[1] == "float") reply = std::to_string(read_float(addr));
-                    else if (parts[1] == "double") reply = std::to_string(read_double(addr));
-                    else if (parts[1] == "qword") reply = std::to_string(read_qword(addr));
-                }
-                // 3. 指针链读取: "chain:int:libil2cpp.so:0x10,0x20,0x30" (默认Xa段，支持第5段传Cd/Cb)
-                else if (parts[0] == "chain" && parts.size() >= 4) {
-                    const char *seg = (parts.size() >= 5) ? parts[4].c_str() : "Xa";
-                    uintptr_t base = smemory::get_module_base_str(parts[2].c_str(), 1, seg);
-                    if (base != 0) {
-                        auto offset_strs = split_str(parts[3], ',');
-                        std::vector<uintptr_t> offsets;
-                        for (const auto &os : offset_strs) {
-                            if (!os.empty()) offsets.push_back(std::stoull(os, nullptr, 16));
-                        }
-                        uintptr_t final_addr = pointer::get_pointer64(base, offsets);
-                        if (final_addr != 0) {
-                            if (parts[1] == "int") reply = std::to_string(read_int(final_addr));
-                            else if (parts[1] == "float") reply = std::to_string(read_float(final_addr));
-                            else if (parts[1] == "double") reply = std::to_string(read_double(final_addr));
-                            else if (parts[1] == "qword") reply = std::to_string(read_qword(final_addr));
-                        }
+        auto parts = split_str(cmd, ':');
+        if (!parts.empty()) {
+            // 1. 获取模块基址: "base:libil2cpp.so" 或 "base:libUnreal.so:Cd"
+            if (parts[0] == "base" && parts.size() >= 2) {
+                const char *seg = (parts.size() >= 3) ? parts[2].c_str() : "Xa";
+                uintptr_t mod_base = smemory::get_module_base_str(parts[1].c_str(), 1, seg);
+                reply = std::to_string(mod_base);
+            }
+            // 2. 直接地址读取: "read:int:十进制地址"
+            else if (parts[0] == "read" && parts.size() >= 3) {
+                uintptr_t addr = std::strtoull(parts[2].c_str(), nullptr, 10);
+                if (parts[1] == "int") reply = std::to_string(read_int(addr));
+                else if (parts[1] == "float") reply = std::to_string(read_float(addr));
+                else if (parts[1] == "double") reply = std::to_string(read_double(addr));
+                else if (parts[1] == "qword") reply = std::to_string(read_qword(addr));
+            }
+            // 3. 指针链读取: "chain:int:libil2cpp.so:0x10,0x20,0x30" (默认Xa段，支持第5段传Cd/Cb)
+            else if (parts[0] == "chain" && parts.size() >= 4) {
+                const char *seg = (parts.size() >= 5) ? parts[4].c_str() : "Xa";
+                uintptr_t base = smemory::get_module_base_str(parts[2].c_str(), 1, seg);
+                if (base != 0) {
+                    auto offset_strs = split_str(parts[3], ',');
+                    std::vector<uintptr_t> offsets;
+                    for (const auto &os : offset_strs) {
+                        if (!os.empty()) offsets.push_back(std::strtoull(os.c_str(), nullptr, 16));
+                    }
+                    uintptr_t final_addr = pointer::get_pointer64(base, offsets);
+                    if (final_addr != 0) {
+                        if (parts[1] == "int") reply = std::to_string(read_int(final_addr));
+                        else if (parts[1] == "float") reply = std::to_string(read_float(final_addr));
+                        else if (parts[1] == "double") reply = std::to_string(read_double(final_addr));
+                        else if (parts[1] == "qword") reply = std::to_string(read_qword(final_addr));
                     }
                 }
-                // 4. 直接地址写入: "write:int:十进制地址:数值"
-                else if (parts[0] == "write" && parts.size() >= 4) {
-                    uintptr_t addr = std::stoull(parts[2]);
-                    if (parts[1] == "int") { write_int(addr, std::stoi(parts[3])); reply = "OK"; }
-                    else if (parts[1] == "float") { write_float(addr, std::stof(parts[3])); reply = "OK"; }
-                    else if (parts[1] == "double") { write_double(addr, std::stod(parts[3])); reply = "OK"; }
-                    else if (parts[1] == "qword") { write_qword(addr, std::stoull(parts[3])); reply = "OK"; }
-                }
-                // 5. 退出服务: "exit"
-                else if (parts[0] == "exit") {
-                    sendto(sockfd, "BYE", 3, 0, (const struct sockaddr *)&cliaddr, len);
-                    break;
-                }
             }
-        } catch (...) {
-            reply = "ERR_EXCEPTION";
+            // 4. 直接地址写入: "write:int:十进制地址:数值"
+            else if (parts[0] == "write" && parts.size() >= 4) {
+                uintptr_t addr = std::strtoull(parts[2].c_str(), nullptr, 10);
+                if (parts[1] == "int") { write_int(addr, std::atoi(parts[3].c_str())); reply = "OK"; }
+                else if (parts[1] == "float") { write_float(addr, std::strtof(parts[3].c_str(), nullptr)); reply = "OK"; }
+                else if (parts[1] == "double") { write_double(addr, std::strtod(parts[3].c_str(), nullptr)); reply = "OK"; }
+                else if (parts[1] == "qword") { write_qword(addr, std::strtoull(parts[3].c_str(), nullptr, 10)); reply = "OK"; }
+            }
+            // 5. 退出服务: "exit"
+            else if (parts[0] == "exit") {
+                sendto(sockfd, "BYE", 3, 0, (const struct sockaddr *)&cliaddr, len);
+                break;
+            }
         }
 
         sendto(sockfd, reply.c_str(), reply.size(), 0, (const struct sockaddr *)&cliaddr, len);

@@ -39,9 +39,14 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
+    // 脱离 su 进程组成为独立系统级后台守护进程，让 su 命令瞬间返回且进程永久驻留
+    if (daemon(1, 0) < 0) {
+        std::cerr << "daemon 后台化失败" << std::endl;
+        return -1;
+    }
+
     int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sockfd < 0) {
-        std::cerr << "创建 Socket 失败" << std::endl;
         return -1;
     }
 
@@ -51,12 +56,9 @@ int main(int argc, char *argv[]) {
     servaddr.sin_port = htons(port);
 
     if (bind(sockfd, (const struct sockaddr *)&servaddr, sizeof(servaddr)) < 0) {
-        std::cerr << "端口绑定失败: " << port << std::endl;
         close(sockfd);
         return -1;
     }
-
-    std::cout << "UDP 内存服务已启动 -> 127.0.0.1:" << port << std::endl;
 
     char buffer[2048];
     socklen_t len = sizeof(cliaddr);
@@ -85,7 +87,7 @@ int main(int argc, char *argv[]) {
                 else if (parts[1] == "double") reply = std::to_string(read_double(addr));
                 else if (parts[1] == "qword") reply = std::to_string(read_qword(addr));
             }
-            // 3. 指针链读取: "chain:int:libil2cpp.so:0x10,0x20,0x30" (默认Xa段，支持第5段传Cd/Cb)
+            // 3. 指针链读取: "chain:int:libil2cpp.so:0x10,0x20,0x30"
             else if (parts[0] == "chain" && parts.size() >= 4) {
                 const char *seg = (parts.size() >= 5) ? parts[4].c_str() : "Xa";
                 uintptr_t base = smemory::get_module_base_str(parts[2].c_str(), 1, seg);
@@ -149,4 +151,5 @@ bool init(const std::string &package) {
     driver_mgr->set_pid(pid);
     return true;
 }
+
 

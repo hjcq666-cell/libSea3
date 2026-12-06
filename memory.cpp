@@ -1,77 +1,155 @@
 #include "smemory.h"
 #include "driver/driver_syscall.h"
-// 可以定义一些自己看得懂的函数 如果决定模板函数看不懂的化
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <cstring>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 
 using namespace pointer;
-bool init(const std::string &package);// 初始化自定义读写 默认不需要动
+
+bool init(const std::string &package);
+
+static std::vector<std::string> split_str(const std::string &s, char delimiter) {
+    std::vector<std::string> tokens;
+    std::string token;
+    std::istringstream tokenStream(s);
+    while (std::getline(tokenStream, token, delimiter)) {
+        tokens.push_back(token);
+    }
+    return tokens;
+}
 
 int main(int argc, char *argv[]) {
+    if (argc < 2) {
+        std::cout << "用法: ./memory <目标包名> [端口号，默认8899]" << std::endl;
+        return 0;
+    }
 
-    init("com.krafton.dndm");
+    std::string target_pkg = argv[1];
+    int port = (argc >= 3) ? std::stoi(argv[2]) : 8899;
 
-    // 模块名 index range(16=cd 8=cb 16384=xa)
-    auto module_base = smemory::get_module_base_str("libUnreal.so", 1, "Cd");// 注意多了一个str的方法 支持字符串 注意大写
-    /**
-        auto module_base = smemory::get_module_base("libgame.so", 2, 16); // 老模板
-        auto module_base = smemory::get_module_base("libgame.so:bss"); // 你可以直接这样 仅限cb
-    **/
-    std::cout << "模块基址: " << std::hex << module_base << std::dec << std::endl;
+    if (!init(target_pkg)) {
+        std::cerr << "初始化驱动或未找到目标进程: " << target_pkg << std::endl;
+        return -1;
+    }
 
-    auto read_i = read_int(module_base);
-    auto read_f = read_float(module_base);
-    auto read_d = read_double(module_base);
+    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sockfd < 0) {
+        std::cerr << "创建 Socket 失败" << std::endl;
+        return -1;
+    }
 
-    std::cout << "读取64 F: " << read_f << std::endl;
+    sockaddr_in servaddr{}, cliaddr{};
+    servaddr.sin_family = AF_INET;
+    servaddr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    servaddr.sin_port = htons(port);
 
-    std::cout << "读取64 D: " << read_i << std::endl;
+    if (bind(sockfd, (const struct sockaddr *)&servaddr, sizeof(servaddr)) < 0) {
+        std::cerr << "端口绑定失败: " << port << std::endl;
+        close(sockfd);
+        return -1;
+    }
 
-    std::cout << "读取64 E: " << read_d << std::endl;
+    std::cout << "UDP 内存服务已启动 -> 127.0.0.1:" << port << std::endl;
 
-    /**
-        write_int(module_base, 20);// 64写入整数
-        write_float(module_base , 20); // 写入浮点
-        write_double(module_base , 20); // 写入E
-    **/
+    char buffer[2048];
+    socklen_t len = sizeof(cliaddr);
 
+    while (true) {
+        int n = recvfrom(sockfd, buffer, sizeof(buffer) - 1, 0, (struct sockaddr *)&cliaddr, &len);
+        if (n <= 0) continue;
+        buffer[n] = '\0';
 
-    auto read_pointer = lsp64(module_base + 0x10);
-    std::cout << "读取指针: 0x" << std::hex << read_pointer << std::dec << std::endl;
+        std::string cmd(buffer);
+        std::string reply = "ERR";
 
-    std::vector<uintptr_t> pointers = { 0x1234, 0x245, 0x123 };
-    auto read_pointer64 = pointer::get_pointer64(module_base, pointers);
-    std::cout << "使用插件读取指针: 0x" << std::hex << read_pointer64 << std::dec << std::endl;
+        try {
+            auto parts = split_str(cmd, ':');
+            if (!parts.empty()) {
+                // 1. 获取模块基址: "base:libil2cpp.so" 或 "base:libUnreal.so:Cd"
+                if (parts[0] == "base" && parts.size() >= 2) {
+                    const char *seg = (parts.size() >= 3) ? parts[2].c_str() : "Xa";
+                    uintptr_t mod_base = smemory::get_module_base_str(parts[1].c_str(), 1, seg);
+                    reply = std::to_string(mod_base);
+                }
+                // 2. 直接地址读取: "read:int:十进制地址"
+                else if (parts[0] == "read" && parts.size() >= 3) {
+                    uintptr_t addr = std::stoull(parts[2]);
+                    if (parts[1] == "int") reply = std::to_string(read_int(addr));
+                    else if (parts[1] == "float") reply = std::to_string(read_float(addr));
+                    else if (parts[1] == "double") reply = std::to_string(read_double(addr));
+                    else if (parts[1] == "qword") reply = std::to_string(read_qword(addr));
+                }
+                // 3. 指针链读取: "chain:int:libil2cpp.so:0x10,0x20,0x30" (默认Xa段，支持第5段传Cd/Cb)
+                else if (parts[0] == "chain" && parts.size() >= 4) {
+                    const char *seg = (parts.size() >= 5) ? parts[4].c_str() : "Xa";
+                    uintptr_t base = smemory::get_module_base_str(parts[2].c_str(), 1, seg);
+                    if (base != 0) {
+                        auto offset_strs = split_str(parts[3], ',');
+                        std::vector<uintptr_t> offsets;
+                        for (const auto &os : offset_strs) {
+                            if (!os.empty()) offsets.push_back(std::stoull(os, nullptr, 16));
+                        }
+                        uintptr_t final_addr = pointer::get_pointer64(base, offsets);
+                        if (final_addr != 0) {
+                            if (parts[1] == "int") reply = std::to_string(read_int(final_addr));
+                            else if (parts[1] == "float") reply = std::to_string(read_float(final_addr));
+                            else if (parts[1] == "double") reply = std::to_string(read_double(final_addr));
+                            else if (parts[1] == "qword") reply = std::to_string(read_qword(final_addr));
+                        }
+                    }
+                }
+                // 4. 直接地址写入: "write:int:十进制地址:数值"
+                else if (parts[0] == "write" && parts.size() >= 4) {
+                    uintptr_t addr = std::stoull(parts[2]);
+                    if (parts[1] == "int") { write_int(addr, std::stoi(parts[3])); reply = "OK"; }
+                    else if (parts[1] == "float") { write_float(addr, std::stof(parts[3])); reply = "OK"; }
+                    else if (parts[1] == "double") { write_double(addr, std::stod(parts[3])); reply = "OK"; }
+                    else if (parts[1] == "qword") { write_qword(addr, std::stoull(parts[3])); reply = "OK"; }
+                }
+                // 5. 退出服务: "exit"
+                else if (parts[0] == "exit") {
+                    sendto(sockfd, "BYE", 3, 0, (const struct sockaddr *)&cliaddr, len);
+                    break;
+                }
+            }
+        } catch (...) {
+            reply = "ERR_EXCEPTION";
+        }
 
+        sendto(sockfd, reply.c_str(), reply.size(), 0, (const struct sockaddr *)&cliaddr, len);
+    }
+
+    close(sockfd);
     return 0;
 }
 
-
-bool init(const std::string &package) {// 获取进程PID和模块基址 by 阿夜
+bool init(const std::string &package) {
     auto pid = smemory::get_package_pid(package);
-
-    // 如果你有自己获取pid的方法也可以使用
-    // smemory::set_pid(pid);
     static auto driver_mgr = new syscall_driver();
 
-    // uintptr_t=64 uint32_t=32
     auto read_flag = smemory::set_read<uintptr_t>([&](uintptr_t address, void *data, size_t size) -> long {
         return driver_mgr->read(address, data, size);
-    });// 调用自定义读写 实现低耦合 理论支持全读写 即使未来出了什么无敌读写也能快速适配
+    });
 
     auto write_flag = smemory::set_write<uintptr_t>([&](uintptr_t address, void *data, size_t size) -> long {
         return driver_mgr->write(address, data, size);
     });
 
-    // 设置完成 下次静态库调用的为编译的读写 小白啥也不用管 默认即可
     if (!read_flag || !write_flag) {
         std::cout << "设置自定义读写失败" << std::endl;
         return false;
     }
 
-    // uintptr_t=64 uint32_t=32 注意 只适配64可读写32
-    // 目前支持自定义读写 syscall pread64 kernel 均自己实现
     if (pid <= 0)
         return false;
     std::cout << "进程PID: " << pid << std::endl;
     driver_mgr->set_pid(pid);
     return true;
 }
+
